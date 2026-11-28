@@ -11,12 +11,14 @@ on:
     types: [opened, synchronize, reopened]
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
+# Least privilege per job (DEC-011): the check job only reads; the merge job writes.
+permissions: {}
 
 jobs:
   guard:
+    permissions:
+      contents: read
+      pull-requests: read
     # Runs for EVERY pull request (DEC-008): a skipped required check counts as passed, so no job-level if.
     runs-on: ubuntu-latest
     outputs:
@@ -65,10 +67,28 @@ jobs:
     needs: guard
     if: needs.guard.outputs.ok == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write   # only to start the dispatcher (DEC-011)
     steps:
-      - name: Merge the checked commit
+      - name: Merge the checked commit (retries if main moved meanwhile, DEC-011 G1)
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$HEAD_SHA"
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3 4 5; do
+            out="$(gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$HEAD_SHA" 2>&1)" && { echo "Merged on attempt $attempt."; exit 0; }
+            echo "Attempt $attempt failed: $out"
+            # Retry only when another merge moved main first; any other error fails at once.
+            echo "$out" | grep -q "Base branch was modified" || exit 1
+            sleep $((attempt * 3))
+          done
+          echo "Giving up after 5 attempts."; exit 1
+
+      - name: Start the dispatcher (a GITHUB_TOKEN merge does not trigger push workflows, DEC-011 D-F1)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/dispatcher.yml/dispatches" -f ref=main
