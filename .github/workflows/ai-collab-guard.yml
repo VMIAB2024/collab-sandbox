@@ -29,21 +29,29 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
+          # Fail closed (DEC-007): PRs from forks are never accepted, whatever the branch name.
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "REJECTED: pull request from a fork ($HEAD_REPO)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" \
             --jq '.[] | "\(.status)\t\(.filename)\t\(.previous_filename // "")"')"
           case "$HEAD_REF" in
-            chatgpt/*) dir="docs/ai-collaboration/chatgpt-to-claude/"; strict=1 ;;
-            *)         dir="docs/ai-collaboration/claude-to-chatgpt/"; strict=0 ;;
+            chatgpt/*) dir="docs/ai-collaboration/chatgpt-to-claude/" ;;
+            *)         dir="docs/ai-collaboration/claude-to-chatgpt/" ;;
           esac
           bad="$(echo "$files" | awk -F'\t' -v d="$dir" '$1!="added" || index($2,d)!=1 || $3!=""' || true)"
           if [ -z "$files" ] || [ -n "$bad" ]; then
-            echo "NOT merging automatically. Only NEW files under $dir are allowed:"
+            echo "REJECTED. Only NEW files under $dir are allowed:"
             echo "$bad"
             echo "ok=false" >> "$GITHUB_OUTPUT"
-            [ "$strict" = 1 ] && exit 1
-            exit 0
+            # Fail closed for every prefix (DEC-007): the required check must fail, so a
+            # forbidden PR can never be merged by hand either.
+            exit 1
           fi
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
