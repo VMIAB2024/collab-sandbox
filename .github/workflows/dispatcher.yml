@@ -1,0 +1,192 @@
+# Model-free dispatcher (A2, DEC-010). Synthetic sandbox only.
+#
+# Every run reconciles ALL message files on main, so a missed, cancelled or failed run loses
+# nothing: the next run picks it up. Each valid message becomes one issue per recipient; the issue
+# title is the idempotency key, so a message is never routed twice.
+#
+# Safety:
+# - Runs only from main (push to main, schedule, manual). A branch cannot change this definition.
+# - No AI, no secrets. GITHUB_TOKEN with contents:read and issues:write only.
+# - Only the frontmatter is parsed, every field is checked against a strict pattern, and the
+#   message body is never read into anything. Untrusted text is never placed in ${{ }} or a shell.
+# - Hard stop: repository variable DISPATCH_ENABLED must be "true".
+# - Limit: DISPATCH_MAX_PER_RUN (default 5) new issues per run; the rest are deferred and logged.
+# - Known residual risk (S2): a branch workflow can create a fake issue. Notifications trigger nothing.
+name: dispatcher
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Reconcile and route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENABLED: ${{ vars.DISPATCH_ENABLED }}
+          MAX_PER_RUN: ${{ vars.DISPATCH_MAX_PER_RUN }}
+          FAIL_AFTER: ${{ vars.DISPATCH_FAIL_AFTER }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          def log(line):
+              print(line); summary.write(line + "\n")
+
+          if os.environ.get("ENABLED", "") != "true":
+              log("PAUSED: DISPATCH_ENABLED is not 'true'. Nothing routed.")
+              sys.exit(0)
+
+          try:
+              max_per_run = int(os.environ.get("MAX_PER_RUN") or "5")
+          except ValueError:
+              max_per_run = 5
+          fail_after = os.environ.get("FAIL_AFTER", "")
+          fail_after = int(fail_after) if fail_after.isdigit() else None
+
+          ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$")
+          SAFE_PATH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+          RECIPIENTS = {"chatgpt", "claude-chat", "claude-code", "pontus"}
+          FOLDERS = {
+              "docs/ai-collaboration/chatgpt-to-claude/": {"chatgpt"},
+              "docs/ai-collaboration/claude-to-chatgpt/": {"claude-chat", "claude-code"},
+          }
+
+          def gh(args, attempts=3):
+              for i in range(attempts):
+                  r = subprocess.run(["gh"] + args, capture_output=True, text=True)
+                  if r.returncode == 0:
+                      return r.stdout
+                  print(f"gh failed (attempt {i+1}/{attempts}): {r.stderr.strip()[:200]}")
+                  time.sleep(2 * (i + 1))
+              raise SystemExit(f"gh failed after {attempts} attempts: {' '.join(args[:3])}")
+
+          def frontmatter(path):
+              # Only the block between the first two '---' lines. The body is never read.
+              fields, lines = {}, []
+              with open(path, encoding="utf-8", errors="replace") as f:
+                  if f.readline().strip() != "---":
+                      return None
+                  for _ in range(40):
+                      line = f.readline()
+                      if not line:
+                          return None
+                      if line.strip() == "---":
+                          break
+                      lines.append(line)
+                  else:
+                      return None
+              for line in lines:
+                  m = re.match(r'^([a-z_]+):\s*"?([^"\n]*)"?\s*$', line)
+                  if m:
+                      fields[m.group(1)] = m.group(2).strip()
+              return fields
+
+          def added_at(path):
+              out = subprocess.run(["git", "log", "--diff-filter=A", "--format=%ct", "--", path],
+                                   capture_output=True, text=True).stdout.split()
+              return int(out[-1]) if out else 0
+
+          # Existing dispatcher issues (open and closed) = what has already been routed.
+          titles = set()
+          page = 1
+          while True:
+              batch = json.loads(gh(["api", f"repos/{repo}/issues?state=all&labels=dispatch&per_page=100&page={page}"]))
+              titles.update(i["title"] for i in batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          messages, rejected = [], []
+          for folder, senders in FOLDERS.items():
+              if not os.path.isdir(folder):
+                  continue
+              for name in sorted(os.listdir(folder)):
+                  path = folder + name
+                  if not name.endswith(".md") or name == "README.md":
+                      continue
+                  safe = path if SAFE_PATH.match(path) else "unsafe-path"
+                  fm = frontmatter(path)
+                  if fm is None:
+                      rejected.append((safe, "no valid frontmatter")); continue
+                  mid, sender = fm.get("id", ""), fm.get("from", "")
+                  to = [t.strip() for t in fm.get("to", "").split(",") if t.strip()]
+                  thread, reply = fm.get("thread_id", ""), fm.get("reply_to", "")
+                  if not ID.match(mid):
+                      rejected.append((safe, "invalid id")); continue
+                  if sender not in senders:
+                      rejected.append((safe, "sender does not match folder")); continue
+                  if not to or any(t not in RECIPIENTS for t in to):
+                      rejected.append((safe, "unknown recipient")); continue
+                  if thread and not ID.match(thread):
+                      rejected.append((safe, "invalid thread_id")); continue
+                  if reply and reply.lower() not in ("null", "none") and not ID.match(reply):
+                      rejected.append((safe, "invalid reply_to")); continue
+                  messages.append({"id": mid, "from": sender, "to": to, "thread": thread or mid,
+                                   "reply": reply, "path": safe, "added": added_at(path)})
+
+          # Duplicate ids: the earliest added file wins, later ones are rejected.
+          seen = {}
+          for m in sorted(messages, key=lambda m: (m["added"], m["path"])):
+              if m["id"] in seen:
+                  rejected.append((m["path"], f"duplicate id (first: {seen[m['id']]})"))
+              else:
+                  seen[m["id"]] = m["path"]
+          valid = [m for m in messages if seen.get(m["id"]) == m["path"]]
+
+          todo = []
+          for m in sorted(valid, key=lambda m: (m["added"], m["path"])):
+              for r in m["to"]:
+                  title = f"[route] {m['id']} -> {r}"
+                  if title not in titles:
+                      todo.append((title, m, r))
+          for path, reason in rejected:
+              title = f"[rejected] {path}"
+              if title not in titles:
+                  todo.append((title, {"path": path, "reason": reason}, None))
+
+          log(f"Scanned: {len(messages)} valid-format, {len(rejected)} rejected, {len(todo)} new notifications pending, limit {max_per_run} per run.")
+          created = 0
+          for title, m, r in todo:
+              if created >= max_per_run:
+                  log(f"DEFERRED (limit reached): {title}")
+                  continue
+              if fail_after is not None and created >= fail_after:
+                  log(f"SIMULATED FAILURE after {created} notification(s) (DISPATCH_FAIL_AFTER={fail_after}).")
+                  sys.exit(1)
+              if r is None:
+                  body = f"Rejected message file `{m['path']}`: {m['reason']}.\n\nRun: {os.environ['RUN_URL']}\n\nThe message body is never read by the dispatcher."
+                  labels = "dispatch,dispatch:rejected"
+              else:
+                  body = (f"- id: `{m['id']}`\n- from: `{m['from']}`\n- to: `{r}`\n- thread: `{m['thread']}`\n"
+                          f"- reply_to: `{m['reply'] or 'none'}`\n- file: `{m['path']}`\n- run: {os.environ['RUN_URL']}\n\n"
+                          "Notification only. The message body is not copied here and nothing is executed.")
+                  labels = f"dispatch,to:{r}"
+              gh(["issue", "create", "-R", repo, "--title", title, "--body", body, "--label", labels])
+              titles.add(title)
+              created += 1
+              log(f"CREATED: {title}")
+          log(f"Done: {created} created.")
+          PY
