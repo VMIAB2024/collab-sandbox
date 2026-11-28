@@ -156,6 +156,24 @@ jobs:
                   seen[m["id"]] = m["path"]
           valid = [m for m in messages if seen.get(m["id"]) == m["path"]]
 
+          # Reference integrity (DEC-013), only for messages not routed yet, so earlier
+          # notifications are never rejected after the fact.
+          by_id = {m["id"]: m for m in valid}
+          checked = []
+          for m in valid:
+              already = any(f"[route] {m['id']} -> {r}" in titles for r in m["to"])
+              if not already:
+                  if m["thread"] != m["id"] and m["thread"] not in by_id:
+                      rejected.append((m["path"], "thread root does not exist")); continue
+                  r = m["reply"]
+                  if r and r.lower() not in ("null", "none"):
+                      if r not in by_id:
+                          rejected.append((m["path"], "reply_to points to a message that does not exist")); continue
+                      if by_id[r]["thread"] != m["thread"]:
+                          rejected.append((m["path"], "reply_to points to a message in another thread")); continue
+              checked.append(m)
+          valid = checked
+
           todo = []
           for m in sorted(valid, key=lambda m: (m["added"], m["path"])):
               for r in m["to"]:
