@@ -44,6 +44,7 @@ jobs:
           ENABLED: ${{ vars.DISPATCH_ENABLED }}
           MAX_PER_RUN: ${{ vars.DISPATCH_MAX_PER_RUN }}
           FAIL_AFTER: ${{ vars.DISPATCH_FAIL_AFTER }}
+          SINCE: ${{ vars.DISPATCH_SINCE }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -65,6 +66,17 @@ jobs:
               max_per_run = 5
           fail_after = os.environ.get("FAIL_AFTER", "")
           fail_after = int(fail_after) if fail_after.isdigit() else None
+          # Baseline (DEC-014): messages added to main before DISPATCH_SINCE (UTC, e.g.
+          # 2026-11-28T23:00:00Z) are history and are never notified. Unset = no baseline.
+          import datetime
+          since_raw = os.environ.get("SINCE", "").strip()
+          since = None
+          if since_raw:
+              try:
+                  since = int(datetime.datetime.strptime(since_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp())
+              except ValueError:
+                  log(f"STOP: DISPATCH_SINCE '{since_raw[:40]}' is not YYYY-MM-DDTHH:MM:SSZ. Nothing routed.")
+                  sys.exit(1)
 
           ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,80}$")
           SAFE_PATH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
@@ -156,9 +168,16 @@ jobs:
                   seen[m["id"]] = m["path"]
           valid = [m for m in messages if seen.get(m["id"]) == m["path"]]
 
+          all_valid = list(valid)   # references may point at baseline messages
+          if since is not None:
+              base = [m for m in valid if m["added"] < since]
+              valid = [m for m in valid if m["added"] >= since]
+              rejected = [(p_, r_) for (p_, r_) in rejected if added_at(p_) >= since]
+              log(f"Baseline: {len(base)} message(s) added before {since_raw} are history and not notified.")
+
           # Reference integrity (DEC-013), only for messages not routed yet, so earlier
           # notifications are never rejected after the fact.
-          by_id = {m["id"]: m for m in valid}
+          by_id = {m["id"]: m for m in all_valid}
           checked = []
           for m in valid:
               already = any(f"[route] {m['id']} -> {r}" in titles for r in m["to"])
