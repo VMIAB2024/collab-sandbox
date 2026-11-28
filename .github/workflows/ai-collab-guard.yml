@@ -19,8 +19,11 @@ jobs:
   guard:
     if: startsWith(github.event.pull_request.head.ref, 'chatgpt/') || startsWith(github.event.pull_request.head.ref, 'claude/')
     runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
     steps:
       - name: Check changed files
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -38,7 +41,22 @@ jobs:
           if [ -z "$files" ] || [ -n "$bad" ]; then
             echo "NOT merging automatically. Only NEW files under $dir are allowed:"
             echo "$bad"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
             [ "$strict" = 1 ] && exit 1
             exit 0
           fi
-          gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$HEAD_SHA"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+  # Separate job: runs only after the required check "guard" has completed, so the
+  # ruleset's required status check is satisfied when the merge is attempted.
+  merge:
+    needs: guard
+    if: needs.guard.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge the checked commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$HEAD_SHA"
