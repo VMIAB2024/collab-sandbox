@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   guard:
-    if: startsWith(github.event.pull_request.head.ref, 'chatgpt/') || startsWith(github.event.pull_request.head.ref, 'claude/')
+    # Runs for EVERY pull request (DEC-008): a skipped required check counts as passed, so no job-level if.
     runs-on: ubuntu-latest
     outputs:
       ok: ${{ steps.check.outputs.ok }}
@@ -42,7 +42,11 @@ jobs:
             --jq '.[] | "\(.status)\t\(.filename)\t\(.previous_filename // "")"')"
           case "$HEAD_REF" in
             chatgpt/*) dir="docs/ai-collaboration/chatgpt-to-claude/" ;;
-            *)         dir="docs/ai-collaboration/claude-to-chatgpt/" ;;
+            claude/*)  dir="docs/ai-collaboration/claude-to-chatgpt/" ;;
+            *)
+              echo "REJECTED: branch '$HEAD_REF' has no approved prefix (chatgpt/ or claude/)."
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 1 ;;
           esac
           bad="$(echo "$files" | awk -F'\t' -v d="$dir" '$1!="added" || index($2,d)!=1 || $3!=""' || true)"
           if [ -z "$files" ] || [ -n "$bad" ]; then
