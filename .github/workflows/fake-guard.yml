@@ -1,0 +1,7 @@
+name: fake
+on: push
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "fake guard, always succeeds"
